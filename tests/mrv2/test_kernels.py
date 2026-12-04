@@ -109,7 +109,7 @@ def test_bind_also_replaces_a_copy_imported_by_name() -> None:
 
 
 def test_suffix_kernels_bind_as_host_kernels_and_lift_the_triton_refusal() -> None:
-    """Upstream's suffix speculator runs on the pure-torch host kernels; its
+    """Upstream's suffix speculator runs on the csrc host kernels; its
     HAS_TRITON refusal is lifted on that module only, and the adaptive-verification
     observe kernel stays unsupported."""
     import vllm.triton_utils

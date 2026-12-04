@@ -30,8 +30,6 @@ import torch
 from vllm.logger import init_logger
 from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_only, apply_top_k_top_p_pytorch
 
-from spyre_inference.v1.worker.spyre import suffix_kernels
-
 logger = init_logger(__name__)
 
 _PACKAGE = "vllm.v1.worker.gpu"
@@ -40,9 +38,8 @@ _PACKAGE = "vllm.v1.worker.gpu"
 _LAUNCH_OPTIONS = frozenset({"num_warps", "num_stages", "num_ctas", "maxnreg"})
 
 # "<module>.<kernel>" under vllm/v1/worker -> its csrc op, which takes the grid and then
-# the kernel's own arguments, or a Python callable with the same contract (pure-torch
-# host implementation; see spyre/v1/worker/spyre/suffix_kernels.py).
-HOST_KERNELS: dict[str, str | Callable[..., Any]] = {
+# the kernel's own arguments.
+HOST_KERNELS: dict[str, str] = {
     "gpu.input_batch._prepare_prefill_inputs_kernel": "mrv2_prepare_prefill_inputs",
     "gpu.input_batch._prepare_pos_seq_lens_kernel": "mrv2_prepare_pos_seq_lens",
     "gpu.input_batch._combine_sampled_and_draft_tokens_kernel": (
@@ -100,16 +97,9 @@ HOST_KERNELS: dict[str, str | Callable[..., Any]] = {
     "gpu.spec_decode.dflash.speculator._prepare_dflash_inputs_kernel": (
         "mrv2_prepare_dflash_inputs"
     ),
-    # Suffix decoding: upstream's speculator, on pure-torch host kernels.
-    "gpu.spec_decode.suffix.speculator._suffix_local_scan_kernel": (
-        suffix_kernels._suffix_local_scan_kernel
-    ),
-    "gpu.spec_decode.suffix.speculator._suffix_finalize_kernel": (
-        suffix_kernels._suffix_finalize_kernel
-    ),
-    "gpu.spec_decode.suffix.speculator._suffix_ingest_kernel": (
-        suffix_kernels._suffix_ingest_kernel
-    ),
+    "gpu.spec_decode.suffix.speculator._suffix_local_scan_kernel": "mrv2_suffix_local_scan",
+    "gpu.spec_decode.suffix.speculator._suffix_finalize_kernel": "mrv2_suffix_finalize",
+    "gpu.spec_decode.suffix.speculator._suffix_ingest_kernel": "mrv2_suffix_ingest",
 }
 
 # Launch sites behind a feature the platform rejects -> that feature.
@@ -338,12 +328,8 @@ def kernel_params(kernel: object) -> list[str]:
     return list(inspect.signature(fn).parameters)  # ty: ignore[invalid-argument-type]
 
 
-def op_params(op_name: "str | Callable[..., Any]") -> list[str]:
-    """The host implementation's argument names after the grid.
-
-    A csrc op's schema keeps C++'s names; a Python host kernel's signature does."""
-    if callable(op_name):
-        return list(inspect.signature(op_name).parameters)[1:]
+def op_params(op_name: str) -> list[str]:
+    """The csrc op's argument names after the grid (its schema keeps C++'s)."""
     schema = getattr(_host_namespace(), op_name).default._schema
     return [a.name for a in schema.arguments[1:]]
 
@@ -441,10 +427,9 @@ def bind(force_host: bool = False) -> set[str]:
         module, attr = _module(name), name.rpartition(".")[2]
         if name in _bound or not hasattr(module, attr):  # gone upstream: bind_or_raise names it
             continue
-        op = op_name if callable(op_name) else getattr(_host_namespace(), op_name)
         stand_ins[name] = HostKernel(
             name,
-            op,
+            getattr(_host_namespace(), op_name),
             kernel_params(getattr(module, attr)),
             op_params(op_name),
         )

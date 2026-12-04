@@ -12,17 +12,30 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""The suffix-decoding host kernels against references transcribed from upstream's
-Triton source (vllm/v1/worker/gpu/spec_decode/suffix/speculator.py), which the
-batched torch implementations must match exactly, tie-breaks included."""
+"""The suffix-decoding csrc host kernels against references transcribed from upstream's
+Triton source (vllm/v1/worker/gpu/spec_decode/suffix/speculator.py), which they must
+match exactly, tie-breaks included."""
 
+import pytest
 import torch
 
-from spyre_inference.v1.worker.spyre.suffix_kernels import (
-    _suffix_finalize_kernel,
-    _suffix_ingest_kernel,
-    _suffix_local_scan_kernel,
+from spyre_inference.v1.sample.sampling_kernels import has_sampling_kernels
+
+pytestmark = pytest.mark.skipif(
+    not has_sampling_kernels(), reason="csrc/ sampling kernels are not built"
 )
+
+
+def _op(name):
+    def launch(grid, *args):
+        getattr(torch.ops._spyre_C, name)(list(grid), *args)
+
+    return launch
+
+
+_suffix_local_scan_kernel = _op("mrv2_suffix_local_scan")
+_suffix_finalize_kernel = _op("mrv2_suffix_finalize")
+_suffix_ingest_kernel = _op("mrv2_suffix_ingest")
 
 HASH_MUL = 0x9E3779B97F4A7C15 - (1 << 64)
 MASK64 = (1 << 64) - 1
@@ -262,6 +275,34 @@ class TestLocalScan:
             )
             assert torch.equal(scratch[:num_reqs], expect)
 
+    def test_long_histories_scan_in_parallel(self):
+        # Past the op's single-thread threshold (65536 history tokens in the batch).
+        torch.manual_seed(2)
+        max_reqs, length, depth, block = 5, 20000, 24, 256
+        num_blocks = -(-length // block)
+        token_ids = torch.randint(0, 3, (max_reqs, length), dtype=torch.int32)
+        idx = torch.tensor([4, 0, 2, 1], dtype=torch.int32)
+        total = torch.tensor([20000, 19000, 3, 18000, 20000], dtype=torch.int32)
+        sampled = torch.tensor([1, 1, 1, 0], dtype=torch.int32)
+        scratch = torch.full((max_reqs, num_blocks), -3, dtype=torch.int64)
+        _suffix_local_scan_kernel(
+            (4, num_blocks),
+            token_ids,
+            token_ids.stride(0),
+            idx,
+            total,
+            sampled,
+            scratch,
+            scratch.stride(0),
+            length + 1,
+            depth,
+            block,
+        )
+        expect = _ref_local_scan(
+            token_ids, idx, total, sampled, 4, num_blocks, length + 1, depth, block
+        )
+        assert torch.equal(scratch[:4], expect)
+
     def test_a_partial_prefill_scores_zero(self):
         token_ids = torch.tensor([[5, 5, 5, 5]], dtype=torch.int32)
         scratch = torch.zeros(1, 1, dtype=torch.int64)
@@ -406,13 +447,10 @@ class TestCorpusDraft:
             g_len, g_chain, g_n = _ref_corpus_draft(
                 row, seq_len, table, corpus, corpus_len, num_buckets, slots, depth, k
             )
-            rows = torch.tensor([row], dtype=torch.int64)
             m_len, m_chain, m_n = _run_corpus_draft(
-                rows, seq_len, table, corpus, corpus_len, num_buckets, slots, depth, k
+                row, seq_len, table, corpus, num_buckets, slots, depth, k
             )
-            assert int(m_len) == g_len
-            assert int(m_n) == g_n
-            assert m_chain[0, :k].tolist() == g_chain, (m_chain, g_chain)
+            assert (m_len, m_n, m_chain) == (g_len, g_n, g_chain)
 
     def test_votes_pick_the_most_frequent_continuation(self):
         # Three documents continue (7, 8) with 5, 5 and 6. The 2-gram key's
@@ -432,46 +470,63 @@ class TestCorpusDraft:
         table[1, bucket2, 0] = (1 << 32) | 4
         table[1, bucket2, 1] = (1 << 32) | 10
         table[1, bucket2, 2] = (1 << 32) | 16
-        m_len, m_chain, m_n = _run_corpus_draft(
-            torch.tensor([row], dtype=torch.int64),
-            4,
-            table,
-            corpus,
-            len(corpus),
-            num_buckets,
-            slots,
-            depth,
-            k,
-        )
-        assert m_chain[0, :k].tolist() == [5, 0]
+        m_len, m_chain, m_n = _run_corpus_draft(row, 4, table, corpus, num_buckets, slots, depth, k)
+        assert m_chain == [5, 0]
         assert m_len == 2 and m_n == 1
 
 
-def _run_corpus_draft(rows, seq_len, table, corpus_list, corpus_len, num_buckets, slots, depth, k):
-    from spyre_inference.v1.worker.spyre.suffix_kernels import _corpus_draft
+def _run_corpus_draft(row, seq_len, table, corpus_list, num_buckets, slots, depth, k):
+    """_corpus_draft through the finalize op, as (match_len, chain, num_tokens).
 
-    k_po2 = 1
-    while k_po2 < k:
-        k_po2 *= 2
-    depth_po2 = 1
-    while depth_po2 < depth:
-        depth_po2 *= 2
+    The corpus draft replaces the local one exactly while the local match is shorter, and
+    a local match ending at the history's end drafts nothing; so the corpus match length
+    is the number of local lengths the corpus still beats."""
+    token_ids = torch.tensor([row], dtype=torch.int32)
     corpus = torch.tensor(corpus_list, dtype=torch.int32)
-    lengths = torch.tensor([seq_len], dtype=torch.int64)
-    return _corpus_draft(
-        rows,
-        lengths,
-        table,
-        corpus,
-        corpus_len,
-        HASH_MUL,
-        num_buckets,
-        slots,
-        depth,
-        depth_po2,
-        k,
-        k_po2,
-    )
+    lp1 = len(row) + 1
+    match_len, chain, num_tokens = 0, [0] * k, 0
+    for local_len in range(depth + 1):
+        drafts = torch.zeros(1, k, dtype=torch.int64)
+        num_valid = torch.zeros(1, dtype=torch.int32)
+        _suffix_finalize_kernel(
+            (1,),
+            token_ids,
+            token_ids.stride(0),
+            torch.zeros(1, dtype=torch.int32),
+            torch.tensor([seq_len], dtype=torch.int32),
+            torch.ones(1, dtype=torch.int32),
+            torch.tensor([-5], dtype=torch.int64),
+            torch.tensor([[local_len * lp1 + seq_len]], dtype=torch.int64),
+            1,
+            1,
+            lp1,
+            corpus,
+            len(corpus_list),
+            table,
+            drafts,
+            num_valid,
+            None,
+            None,
+            None,
+            None,
+            True,
+            False,
+            HASH_MUL,
+            num_buckets,
+            slots,
+            depth,
+            1 << (depth - 1).bit_length(),
+            k,
+            1 << (k - 1).bit_length(),
+            1,
+        )
+        if int(num_valid[0]) == 0:
+            break
+        match_len = local_len + 1
+        if local_len == 0:
+            num_tokens = int(num_valid[0])
+            chain = [t if i < num_tokens else 0 for i, t in enumerate(drafts[0].tolist())]
+    return match_len, chain, num_tokens
 
 
 class TestFinalize:
