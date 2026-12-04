@@ -1006,6 +1006,7 @@ def speculative_decoding(default_vllm_config, monkeypatch):
                 method="suffix",
                 num_speculative_tokens=num_speculative_tokens,
                 num_speculative_tokens_per_batch_size=None,
+                max_num_new_slots_for_drafting=0,
                 parallel_drafting=False,
             ),
         )
