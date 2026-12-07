@@ -209,8 +209,8 @@ def batched_decode_kernel(
 
     Each sequence has verify_len query rows: 1 at decode, 1 + k when verifying k
     speculative drafts. They fold with the query group into M = verify_len *
-    num_queries_per_kv, the matmul's row axis. The mask's group axis is then M, not 1:
-    the builder expands it, as torch-spyre cannot broadcast the group out of M.
+    num_queries_per_kv, the matmul's row axis. The mask is then [C, J, B, 1, verify_len,
+    block_size], one row per token, and the kernel splits M to broadcast it.
     rep_row_ids holds entries * verify_len rows, and the result is
     [num_seqs * verify_len, num_heads, head_size], row s * verify_len + t holding
     sequence s's token t.
@@ -265,7 +265,16 @@ def batched_decode_kernel(
         # Leading-axis split only: torch-spyre rejects merging a permuted axis pair, and
         # the mask's advancing read window must stay unflattened.
         sc = scores.reshape(blocks_per_chunk, num_seqs, num_kv_heads, m, block_size)
-        sc = sc + mask_rows
+        if verify_len == 1:
+            sc = sc + mask_rows
+        else:
+            # One mask row per token, broadcast over the KV heads and the query group. At
+            # most 5-D: the device's broadcast add takes no more.
+            e = blocks_per_chunk * num_seqs
+            sc = (
+                sc.reshape(e, num_kv_heads, verify_len, num_queries_per_kv, block_size)
+                + mask_rows.reshape(e, 1, verify_len, 1, block_size)
+            ).reshape(blocks_per_chunk, num_seqs, num_kv_heads, m, block_size)
         if entry_local:
             return (
                 _entry_local_update(

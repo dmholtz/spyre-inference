@@ -529,10 +529,9 @@ class SpyreAttentionMetadata(AttentionMetadata):
     decode_out_rows_dev: torch.Tensor | None = None
     chunk_page_ids_cpu: torch.Tensor | None = None  # [padded_batch_blocks, B_seqs] int32
     chunk_page_ids_dev: torch.Tensor | None = None
-    # [padded_batch_blocks, B_seqs, KV, 1 or M, block] fp16, M = decode_query_len *
-    # num_queries_per_kv: one row per verification token per query head of its group, 1
-    # (broadcast) at plain decode. The KV extent is 1 unless the tiled walk needs it
-    # materialized (see the construction site).
+    # [padded_batch_blocks, B_seqs, KV, 1, block] fp16 at plain decode;
+    # [padded_batch_blocks, B_seqs, 1, decode_query_len, block] under verification, one
+    # row per token, which the kernel broadcasts over the KV heads and the query group.
     mask_by_chunk_cpu: torch.Tensor | None = None
     mask_by_chunk_dev: torch.Tensor | None = None
     # The chunk counts this batch's dynamic kernel runs; the chunk index and mask are
@@ -1489,23 +1488,15 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
         # block 0, so its padded blocks can stay -inf and contribute zero.
         # Holds under a window too: first_active <= num_blocks - 1.
         mask_bs_bb[n:, 0] = torch.finfo(self.model_dtype).min
-        # Block-major, so each blocks_per_chunk tile is contiguous. The KV axis
-        # is materialized: the tiled body cannot propagate a broadcast window's
-        # layout through a trip. Under verification the group axis is repeated to
-        # the kernel's M = verify_len * qpk rows, token-major: torch-spyre cannot
-        # broadcast the group out of M.
-        group_extent = 1 if decode_query_len == 1 else self.num_heads // self.num_kv_heads
+        # Block-major, so each blocks_per_chunk tile is contiguous. At plain decode the
+        # KV axis is materialized: the tiled body cannot propagate a broadcast window's
+        # layout through a trip. A verification mask is one row per token: the kernel
+        # splits M = verify_len * qpk and broadcasts it over the KV heads and the group.
+        kv_extent = self.num_kv_heads if decode_query_len == 1 else 1
         mask_by_chunk_cpu = (
             mask_bs_bb.transpose(0, 1)
             .unsqueeze(2)
-            .expand(
-                padded_batch_blocks,
-                b_seqs,
-                self.num_kv_heads,
-                decode_query_len,
-                block_size,
-            )
-            .repeat_interleave(group_extent, dim=3)
+            .expand(padded_batch_blocks, b_seqs, kv_extent, decode_query_len, block_size)
             .contiguous()
         )
         return (

@@ -3616,7 +3616,8 @@ def test_batched_verify_matches_fp32_reference(
     assert md.padded_num_seqs is not None, "the builder declined the batched path"
     assert md.decode_query_len == k + 1
     assert md.num_decode_seqs == num_batched
-    assert md.mask_by_chunk_cpu.shape[3] == (k + 1) * qpk
+    # One row per verify token; the kernel broadcasts it over the KV heads and the group.
+    assert md.mask_by_chunk_cpu.shape[2:4] == (1, k + 1)
 
     # Staging-shaped: wider than every gathered row, as the impl's buffer is.
     staging = torch.zeros(512, num_heads, head_size)
