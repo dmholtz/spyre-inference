@@ -24,6 +24,7 @@ import contextlib
 import functools
 import math
 import time
+from collections import Counter
 from collections.abc import Callable
 from contextvars import copy_context
 from dataclasses import dataclass, field, replace
@@ -653,6 +654,9 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
         # A verification of k drafts is a decode here: the batched kernel serves it,
         # so reorder it with the decodes (upstream then lifts the threshold to 1 + k).
         self._init_reorder_batch_threshold(reorder_batch_threshold=1, supports_spec_as_decode=True)
+        # Under speculative decoding: verification steps, those where the batched kernel left
+        # some verify-width request to the per-seq loop, and how many requests it left.
+        self.verify_fallback_stats: Counter[str] = Counter()
 
     @property
     def attn_bucketer(self) -> SpyreAttnBucketer:
@@ -1234,6 +1238,32 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
                     and may_split
                 ):
                     decode_groups = self._batched_decode_groups(decode_blocks, *rest)
+
+        if self._attn_bucketer.batched_decode_query_len > 1 and not per_seq_only:
+            served = (
+                num_decode_seqs if padded_num_seqs is not None or decode_groups is not None else 0
+            )
+            threshold = self.reorder_batch_threshold or 1
+            verify_like = int(((query_lens > 0) & (query_lens <= threshold)).sum())
+            stats = self.verify_fallback_stats
+            stats["steps"] += 1
+            if verify_like > served:
+                stats["fallback_steps"] += 1
+                stats["fallback_seqs"] += verify_like - served
+                logger.debug(
+                    "batched verify left %d of %d verify-width requests to the per-seq loop "
+                    "(query lens %s)",
+                    verify_like - served,
+                    verify_like,
+                    query_lens.tolist(),
+                )
+            if stats["steps"] % 1000 == 0 and stats["fallback_steps"]:
+                logger.info(
+                    "batched verify fallbacks: %d of %d steps, %d requests on the per-seq loop",
+                    stats["fallback_steps"],
+                    stats["steps"],
+                    stats["fallback_seqs"],
+                )
 
         return SpyreAttentionMetadata(
             num_actual_tokens=common_attn_metadata.num_actual_tokens,
