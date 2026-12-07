@@ -164,16 +164,15 @@ def batched_decode_chunking(
 
 
 def batched_decode_query_len(vllm_config: VllmConfig) -> int:
-    """Query width the batched decode kernel serves: 1, or 1 + k under spec decode.
+    """Query width the batched decode kernel serves: 1, or the widest verification.
 
-    The runner verifies all k drafts of every request, so a verification is 1 + k wide,
-    except under a per-batch-size k, which has no single width.
+    The widest request the reorder threshold counts as a decode, so every verification
+    fits one slot; a narrower one pads its slot. A per-batch-size k has no single width.
     """
     spec = vllm_config.speculative_config
     if spec is None or not spec.num_speculative_tokens:
         return 1
-    width = 1 + spec.num_speculative_tokens
-    return 1 if spec.num_speculative_tokens_per_batch_size else width
+    return 1 if spec.num_speculative_tokens_per_batch_size else max_decode_query_len(vllm_config)
 
 
 def share_block_slots(blocks: list[int], slots: int) -> tuple[int, list[int]]:

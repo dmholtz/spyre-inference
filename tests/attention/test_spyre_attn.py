@@ -3392,11 +3392,13 @@ def test_spyre_attn_batched_decode_correctness(
         # Verification rows straddling a block boundary.
         pytest.param([(4, 129), (4, 130), (4, 131), (4, 256)], None, True, id="verify_boundary"),
         pytest.param([(4, 256)] * 4 + [(64, 256)], None, True, id="verify_prefix_plus_prefill"),
-        # A verification short of k drafts ends the prefix; the rest go per-seq.
+        # A verification short of k drafts pads its slot, first in the batch or not.
         pytest.param([(4, 256), (4, 384), (2, 128), (4, 512)], None, True, id="non_uniform"),
+        pytest.param([(3, 256), (4, 384), (1, 128), (4, 512)], None, True, id="short_first"),
         pytest.param([(4, 256), (4, 512), (4, 128), (4, 384)], 50.0, True, id="verify_soft_cap"),
-        # Width 1 is not the recorded verification width: the per-seq loop serves it.
-        pytest.param([(1, 256), (1, 512)], None, False, id="plain_decode_stays_per_seq"),
+        # Plain decode under speculative decoding pads to the verification width.
+        pytest.param([(1, 256), (1, 512)], None, True, id="plain_decode_padded"),
+        pytest.param([(1, 256), (3, 512)] + [(64, 256)], None, True, id="short_plus_prefill"),
     ],
 )
 @pytest.mark.parametrize(
@@ -3547,8 +3549,9 @@ def test_spyre_attn_warmup_records_a_batched_decode_variant(
         pytest.param([(4, 70), (4, 200), (4, 129)], 3, id="verify_padded_batch"),
         # Verification rows straddling a block boundary each get their own cutoff.
         pytest.param([(4, 128), (4, 130), (4, 66), (4, 64)], 4, id="verify_block_boundary"),
-        # A verification the scheduler could not give all k drafts ends the prefix.
-        pytest.param([(4, 90), (4, 200), (2, 100), (4, 70)], 2, id="non_uniform_prefix"),
+        # A verification the scheduler could not give all k drafts pads its slot.
+        pytest.param([(4, 90), (4, 200), (2, 100), (4, 70)], 4, id="non_uniform_prefix"),
+        pytest.param([(3, 90), (1, 200), (4, 129), (2, 70)], 4, id="short_first"),
     ],
 )
 @pytest.mark.parametrize("use_sinks", [False, True], ids=["no_sinks", "sinks"])
@@ -3658,16 +3661,34 @@ def test_batched_verify_matches_fp32_reference(
     n = md.num_decode_tokens
     assert actual.shape == (md.padded_num_seqs * (k + 1), num_heads, head_size)
     assert torch.isfinite(actual).all(), "a padded row would publish NaN through the store"
+    rows = md.decode_out_rows_cpu
+    assert (rows is None) == all(q == k + 1 for q in query_lens[:num_batched])
+    if rows is not None:
+        # The store's scatter: real tokens to their query rows, padding past the batch.
+        real = rows < num_tokens
+        assert int(real.sum()) == n
+        published = torch.empty_like(actual[:n])
+        published[rows[real].long()] = actual[real]
+        actual = published
     torch.testing.assert_close(actual[:n], expected[:n], atol=1e-4, rtol=1e-4)
 
 
-def test_plain_decode_prefix_under_speculative_decoding_stays_per_seq(
+def test_plain_decode_prefix_under_speculative_decoding_pads_slots(
     default_vllm_config, speculative_decoding
 ) -> None:
-    """Warmup records only the verification width, so a width-1 prefix must not dispatch."""
+    """Warmup records only the verification width, so a width-1 prefix runs at that width,
+    each sequence's spare rows repeating its token and storing to the scratch row."""
     from spyre_testing_plugin.attn_helpers import _padded_mask_metadata
+    from vllm.config import get_current_vllm_config
 
     speculative_decoding(3)
     md = _padded_mask_metadata([(1, 100), (1, 200)], num_kv_heads=2, num_query_heads=8)
-    assert md.decode_query_len == 1
-    assert md.padded_num_seqs is None
+    assert md.decode_query_len == 4
+    assert md.padded_num_seqs is not None
+    scratch = get_current_vllm_config().scheduler_config.max_num_batched_tokens
+    rows = md.decode_out_rows_cpu.reshape(md.padded_num_seqs, 4)
+    assert rows[:2, 0].tolist() == [0, 1]
+    assert (rows[:2, 1:] == scratch).all() and (rows[2:] == scratch).all()
+    # Every entry of a sequence gathers its one query row.
+    gathered = md.rep_row_ids_cpu.reshape(-1, md.padded_num_seqs, 4)
+    assert (gathered[:, 0] == 0).all() and (gathered[:, 1] == 1).all()
